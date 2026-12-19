@@ -1,11 +1,11 @@
 use crate::docx_processor::{ConversionResult, convert_docx_bytes};
 use crate::fonts::{FAMILY_BOLD, FAMILY_MEDIUM, install_system_fonts};
 use crate::rules::EskdRules;
-use crate::theme;
+use crate::theme::{Palette, ThemeMode, detect_system_theme};
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId, Frame,
-    Layout, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Vec2,
+    Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -32,6 +32,8 @@ enum ProcessState {
 
 pub struct EskdesherApp {
     rules: EskdRules,
+    palette: Palette,
+    rules_expanded: bool,
     selected: Option<SelectedFile>,
     state: ProcessState,
     worker_rx: Option<Receiver<Result<ConversionResult, String>>>,
@@ -42,17 +44,26 @@ pub struct EskdesherApp {
 impl EskdesherApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_system_fonts(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(theme::build_visuals());
+
+        let args: Vec<String> = std::env::args().collect();
+        let initial_mode = if args.iter().any(|a| a == "--dark") {
+            ThemeMode::Dark
+        } else if args.iter().any(|a| a == "--light") {
+            ThemeMode::Light
+        } else {
+            detect_system_theme()
+        };
+        let palette = Palette::for_mode(initial_mode);
+        cc.egui_ctx.set_visuals(palette.visuals());
 
         let image = ColorImage::from_rgba_unmultiplied([64, 64], APP_ICON_RGBA);
-        let icon_texture = Some(cc.egui_ctx.load_texture(
-            "app_icon",
-            image,
-            TextureOptions::LINEAR,
-        ));
+        let icon_texture =
+            Some(cc.egui_ctx.load_texture("app_icon", image, TextureOptions::LINEAR));
 
         let mut app = Self {
             rules: EskdRules::default(),
+            palette,
+            rules_expanded: args.iter().any(|a| a == "--settings"),
             selected: None,
             state: ProcessState::Idle,
             worker_rx: None,
@@ -60,14 +71,23 @@ impl EskdesherApp {
             status_note: None,
         };
 
-        if let Some(path_str) = std::env::args().nth(1) {
-            let path = PathBuf::from(path_str);
+        if let Some(arg_path) = args.iter().skip(1).find(|a| !a.starts_with("--")) {
+            let path = PathBuf::from(arg_path);
             if path.is_file() {
                 app.select_path(path);
             }
         }
 
         app
+    }
+
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        let next = match self.palette.mode {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+        };
+        self.palette = Palette::for_mode(next);
+        ctx.set_visuals(self.palette.visuals());
     }
 
     fn select_path(&mut self, path: PathBuf) {
@@ -210,6 +230,25 @@ impl EskdesherApp {
         self.status_note = None;
     }
 
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (open_key, save_key, enter_key) = ctx.input(|input| {
+            let open = input.key_pressed(Key::O)
+                && input.modifiers.matches_logically(Modifiers::COMMAND);
+            let save = input.key_pressed(Key::S)
+                && input.modifiers.matches_logically(Modifiers::COMMAND);
+            let enter = input.key_pressed(Key::Enter);
+            (open, save, enter)
+        });
+
+        if open_key && !matches!(self.state, ProcessState::Processing) {
+            self.open_file_dialog();
+        } else if save_key && matches!(self.state, ProcessState::Done { .. }) {
+            self.save_converted_file();
+        } else if enter_key && matches!(self.state, ProcessState::Idle) && self.selected.is_some() {
+            self.start_conversion(ctx);
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) -> bool {
         let (is_hovering, dropped) = ctx.input(|input| {
             let hovering = !input.raw.hovered_files.is_empty();
@@ -229,57 +268,79 @@ impl EskdesherApp {
         is_hovering
     }
 
-    fn render_header(&self, ui: &mut egui::Ui) {
+    fn render_header(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let mut toggle_theme = false;
+
         ui.horizontal(|ui| {
             if let Some(tex) = &self.icon_texture {
-                ui.image((tex.id(), Vec2::splat(40.0)));
-                ui.add_space(4.0);
+                ui.image((tex.id(), Vec2::splat(34.0)));
+                ui.add_space(6.0);
             }
 
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new("ЕСКДЕШЕР")
+                            .font(FontId::new(16.5, FontFamily::Name(FAMILY_BOLD.into())))
+                            .color(p.text_primary),
+                    );
+                    let ver_font = FontId::new(10.0, FontFamily::Name(FAMILY_MEDIUM.into()));
+                    let ver_galley = ui
+                        .painter()
+                        .layout_no_wrap("0.2".to_owned(), ver_font, p.text_muted);
+                    let (vr, _) = ui.allocate_exact_size(
+                        Vec2::new(ver_galley.size().x + 10.0, 17.0),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(vr, CornerRadius::same(6), p.surface_alt);
+                    ui.painter().galley(
+                        Pos2::new(
+                            vr.center().x - ver_galley.size().x * 0.5,
+                            vr.center().y - ver_galley.size().y * 0.5,
+                        ),
+                        ver_galley,
+                        p.text_muted,
+                    );
+                });
                 ui.label(
-                    RichText::new("ЕСКДЕШЕР")
-                        .font(FontId::new(19.0, FontFamily::Name(FAMILY_BOLD.into())))
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Форматирование .docx по правилам ЕСКД")
-                        .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
+                    RichText::new("Офлайн-форматтер .docx")
+                        .size(11.5)
+                        .color(p.text_secondary),
                 );
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let pill_font = FontId::new(11.0, FontFamily::Name(FAMILY_MEDIUM.into()));
-                let pill_text = "Офлайн";
-                let text_galley =
-                    ui.painter()
-                        .layout_no_wrap(pill_text.to_owned(), pill_font, theme::SUCCESS_TEXT);
-                let pill_w = 10.0 + 7.0 + 5.0 + text_galley.size().x + 10.0;
-                let pill_h = 24.0;
-                let (pill_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(pill_rect, CornerRadius::same(12), theme::SUCCESS_BG);
-                painter.rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(12),
-                    Stroke::new(1.0, theme::SUCCESS_BORDER),
-                    StrokeKind::Inside,
-                );
-                let dot_center = Pos2::new(pill_rect.left() + 13.5, pill_rect.center().y);
-                painter.circle_filled(dot_center, 3.2, theme::SUCCESS_DOT);
-                let text_pos = Pos2::new(
-                    pill_rect.left() + 22.0,
-                    pill_rect.center().y - text_galley.size().y * 0.5,
-                );
-                painter.galley(text_pos, text_galley, theme::SUCCESS_TEXT);
+                let theme_resp = add_icon_button(ui, &p, Vec2::splat(32.0), "Сменить тему");
+                let icon_center = theme_resp.rect.center();
+                match p.mode {
+                    ThemeMode::Light => draw_moon_icon(ui.painter(), icon_center, p.text_secondary),
+                    ThemeMode::Dark => draw_sun_icon(ui.painter(), icon_center, p.text_secondary),
+                }
+                if theme_resp.clicked() {
+                    toggle_theme = true;
+                }
+
+                ui.add_space(6.0);
+                let (dot_rect, dot_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.2, p.success_dot.gamma_multiply(0.22));
+                ui.painter().circle_filled(dot_rect.center(), 3.0, p.success_dot);
+                dot_resp.on_hover_text("Работает полностью локально, без интернета");
             });
         });
+
+        if toggle_theme {
+            let ctx = ui.ctx().clone();
+            self.toggle_theme(&ctx);
+        }
     }
 
     fn render_drop_zone(&mut self, ui: &mut egui::Ui, is_hovering_file: bool) {
+        let p = self.palette;
         let width = ui.available_width();
 
         if let Some(selected) = self.selected.clone() {
@@ -287,87 +348,76 @@ impl EskdesherApp {
             let mut remove_clicked = false;
 
             Frame::new()
-                .fill(theme::SURFACE)
+                .fill(p.surface)
                 .stroke(Stroke::new(
                     1.0,
-                    if is_hovering_file {
-                        theme::ACCENT
-                    } else {
-                        theme::BORDER
-                    },
+                    if is_hovering_file { p.accent } else { p.border },
                 ))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::symmetric(16, 16))
-                .shadow(theme::subtle_shadow())
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(14, 14))
+                .shadow(p.card_shadow())
                 .show(ui, |ui| {
-                    let inner_w = width - 34.0;
+                    let inner_w = width - 30.0;
                     ui.set_width(inner_w);
                     ui.horizontal(|ui| {
                         let (icon_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(42.0, 46.0), Sense::hover());
-                        draw_doc_badge(ui.painter(), icon_rect, "DOCX");
+                            ui.allocate_exact_size(Vec2::new(40.0, 44.0), Sense::hover());
+                        draw_doc_badge(ui.painter(), icon_rect, &p, "DOCX");
                         ui.add_space(6.0);
 
                         let controls_w = if matches!(self.state, ProcessState::Processing) {
                             0.0
                         } else {
-                            110.0
+                            68.0
                         };
-                        let name_w = (inner_w - 56.0 - controls_w).max(60.0);
+                        let name_w = (inner_w - 52.0 - controls_w).max(60.0);
 
                         ui.allocate_ui_with_layout(
-                            Vec2::new(name_w, 42.0),
+                            Vec2::new(name_w, 40.0),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                ui.add_space(4.0);
-                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.add_space(3.0);
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&selected.name)
                                             .font(FontId::new(
-                                                13.5,
+                                                13.2,
                                                 FontFamily::Name(FAMILY_MEDIUM.into()),
                                             ))
-                                            .color(theme::TEXT_PRIMARY),
+                                            .color(p.text_primary),
                                     )
                                     .truncate(),
                                 );
                                 ui.label(
                                     RichText::new(format_file_size(selected.size_bytes))
-                                        .size(11.5)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .size(11.3)
+                                        .color(p.text_secondary),
                                 );
                             },
                         );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !matches!(self.state, ProcessState::Processing) {
-                                let close_btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new("×")
-                                            .size(16.0)
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(Vec2::splat(28.0))
-                                    .corner_radius(CornerRadius::same(8)),
+                                let clear_resp =
+                                    add_icon_button(ui, &p, Vec2::splat(30.0), "Убрать файл");
+                                draw_close_icon(
+                                    ui.painter(),
+                                    clear_resp.rect.center(),
+                                    p.text_secondary,
                                 );
-                                if close_btn.on_hover_text("Убрать файл").clicked() {
+                                if clear_resp.clicked() {
                                     remove_clicked = true;
                                 }
-                                let change_btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new("Заменить")
-                                            .size(11.5)
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .fill(theme::CHIP_BG)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(Vec2::new(68.0, 26.0))
-                                    .corner_radius(CornerRadius::same(8)),
+                                ui.add_space(2.0);
+                                let replace_resp =
+                                    add_icon_button(ui, &p, Vec2::splat(30.0), "Выбрать другой");
+                                draw_replace_icon(
+                                    ui.painter(),
+                                    replace_resp.rect.center(),
+                                    p.text_secondary,
                                 );
-                                if change_btn.clicked() {
+                                if replace_resp.clicked() {
                                     replace_clicked = true;
                                 }
                             }
@@ -383,64 +433,64 @@ impl EskdesherApp {
             return;
         }
 
-        let zone_height = 148.0;
+        let zone_height = 152.0;
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, zone_height), Sense::click());
         let hovered = response.hovered() || is_hovering_file;
-
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
-        let bg = if hovered {
-            theme::DROP_BG_HOVER
+        let bg = if is_hovering_file {
+            p.drop_hover
         } else {
-            theme::DROP_BG
+            p.surface
         };
         let border_color = if is_hovering_file {
-            theme::ACCENT
+            p.accent
         } else if hovered {
-            Color32::from_rgb(96, 165, 250)
+            p.border_hover
         } else {
-            theme::BORDER_STRONG
+            p.border
         };
 
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(16), bg);
-        draw_dashed_rounded_rect(
-            painter,
-            rect.shrink(1.0),
-            16.0,
-            if is_hovering_file { 2.0 } else { 1.4 },
-            border_color,
-        );
-
-        let center_x = rect.center().x;
-        let icon_center = Pos2::new(center_x, rect.top() + 50.0);
-        draw_upload_icon(painter, icon_center, if hovered { theme::ACCENT } else { theme::TEXT_SECONDARY });
-
-        let title = if is_hovering_file {
-            "Отпустите файл .docx"
+        painter.rect_filled(rect, CornerRadius::same(18), bg);
+        if is_hovering_file || hovered {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(18),
+                Stroke::new(if is_hovering_file { 1.6 } else { 1.2 }, border_color),
+                StrokeKind::Inside,
+            );
         } else {
-            "Перетащите документ .docx сюда"
-        };
-        painter.text(
-            Pos2::new(center_x, rect.top() + 92.0),
-            Align2::CENTER_CENTER,
-            title,
-            FontId::new(14.0, FontFamily::Name(FAMILY_MEDIUM.into())),
-            if hovered {
-                theme::ACCENT_PRESSED
-            } else {
-                theme::TEXT_PRIMARY
-            },
+            draw_dashed_rounded_rect(painter, rect.shrink(1.0), 17.0, 1.3, border_color);
+        }
+
+        let cx = rect.center().x;
+        draw_upload_icon(
+            painter,
+            Pos2::new(cx, rect.top() + 52.0),
+            &p,
+            hovered,
         );
         painter.text(
-            Pos2::new(center_x, rect.top() + 114.0),
+            Pos2::new(cx, rect.top() + 97.0),
             Align2::CENTER_CENTER,
-            "или нажмите, чтобы выбрать файл на компьютере",
+            if is_hovering_file {
+                "Отпустите файл"
+            } else {
+                "Перетащите .docx сюда"
+            },
+            FontId::new(14.5, FontFamily::Name(FAMILY_MEDIUM.into())),
+            p.text_primary,
+        );
+        painter.text(
+            Pos2::new(cx, rect.top() + 119.0),
+            Align2::CENTER_CENTER,
+            "или нажмите, чтобы выбрать на компьютере",
             FontId::new(11.8, FontFamily::Proportional),
-            theme::TEXT_SECONDARY,
+            p.text_secondary,
         );
 
         if response.clicked() {
@@ -448,118 +498,228 @@ impl EskdesherApp {
         }
     }
 
-    fn render_rules_card(&self, ui: &mut egui::Ui) {
+    fn render_rules_card(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
         let width = ui.available_width();
+        let mut toggle_expand = false;
+
         Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
             .corner_radius(CornerRadius::same(14))
-            .inner_margin(theme::card_margin())
+            .inner_margin(Margin::symmetric(15, 12))
             .show(ui, |ui| {
-                ui.set_width(width - 34.0);
-                ui.spacing_mut().item_spacing.y = 9.0;
+                let inner_w = width - 32.0;
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-                ui.horizontal(|ui| {
+                let (hdr_rect, hdr_resp) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::click());
+                if hdr_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let hp = ui.painter();
+                hp.text(
+                    Pos2::new(hdr_rect.left(), hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Правила ЕСКД",
+                    FontId::new(12.3, FontFamily::Name(FAMILY_MEDIUM.into())),
+                    p.text_primary,
+                );
+                let action_label = if self.rules_expanded {
+                    "Свернуть"
+                } else {
+                    "Настроить"
+                };
+                hp.text(
+                    Pos2::new(hdr_rect.right() - 14.0, hdr_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    action_label,
+                    FontId::new(11.2, FontFamily::Proportional),
+                    if hdr_resp.hovered() {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    },
+                );
+                draw_chevron(
+                    hp,
+                    Pos2::new(hdr_rect.right() - 5.0, hdr_rect.center().y),
+                    if hdr_resp.hovered() {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    },
+                    self.rules_expanded,
+                );
+                if hdr_resp.clicked() {
+                    toggle_expand = true;
+                }
+
+                ui.add_space(6.0);
+                if !self.rules_expanded {
                     ui.label(
-                        RichText::new("Правила ЕСКД")
-                            .font(FontId::new(12.5, FontFamily::Name(FAMILY_MEDIUM.into())))
-                            .color(theme::TEXT_PRIMARY),
+                        RichText::new(self.rules.compact_summary())
+                            .size(11.3)
+                            .color(p.text_secondary),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Базовый профиль")
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    });
-                });
+                } else {
+                    let line_rect = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover()).0;
+                    ui.painter().line_segment(
+                        [line_rect.left_center(), line_rect.right_center()],
+                        Stroke::new(1.0, p.divider),
+                    );
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
 
-                let chips = self.rules.summary_chips();
-                draw_wrapped_chips(ui, &chips, width - 34.0);
+                    render_toggle_row(
+                        ui,
+                        inner_w,
+                        &p,
+                        "Поля страницы (A4)",
+                        "лево 2 · право 1,5 · верх/низ 2 см",
+                        &mut self.rules.apply_page_margins,
+                    );
+                    render_toggle_row(
+                        ui,
+                        inner_w,
+                        &p,
+                        "Рисунки и подписи",
+                        "по центру, Рисунок N - Подпись",
+                        &mut self.rules.format_figures,
+                    );
+                    render_toggle_row(
+                        ui,
+                        inner_w,
+                        &p,
+                        "Таблицы и подписи",
+                        "сверху слева, Таблица N - Название",
+                        &mut self.rules.table_captions,
+                    );
+                    render_toggle_row(
+                        ui,
+                        inner_w,
+                        &p,
+                        "Заголовки разделов",
+                        "без точки в конце, не отрывать от текста",
+                        &mut self.rules.format_headings,
+                    );
+                }
             });
+
+        if toggle_expand {
+            self.rules_expanded = !self.rules_expanded;
+        }
     }
 
     fn render_action_area(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
         let width = ui.available_width();
 
         match &self.state {
             ProcessState::Idle => {
                 let enabled = self.selected.is_some();
-                if add_primary_button(ui, "Преобразовать", Vec2::new(width, 44.0), enabled).clicked()
+                if add_primary_button(ui, &p, "Преобразовать", Vec2::new(width, 44.0), enabled)
+                    .clicked()
                 {
                     let ctx = ui.ctx().clone();
                     self.start_conversion(&ctx);
                 }
             }
             ProcessState::Processing => {
-                ui.add_enabled(
-                    false,
-                    egui::Button::new(
-                        RichText::new("Преобразование...")
-                            .font(FontId::new(14.0, FontFamily::Name(FAMILY_MEDIUM.into())))
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .fill(theme::DISABLED_BG)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(12))
-                    .min_size(Vec2::new(width, 44.0)),
-                );
+                add_primary_button(ui, &p, "Преобразование...", Vec2::new(width, 44.0), false);
             }
             ProcessState::Done { result, saved_path } => {
                 let stats = result.stats.clone();
-                let already_saved = saved_path.is_some();
+                let saved_clone = saved_path.clone();
                 let mut do_save = false;
+                let mut do_open_folder = false;
                 let mut do_reset = false;
 
                 Frame::new()
-                    .fill(theme::SUCCESS_BG)
-                    .stroke(Stroke::new(1.0, theme::SUCCESS_BORDER))
-                    .corner_radius(CornerRadius::same(12))
+                    .fill(p.success_bg)
+                    .stroke(Stroke::new(1.0, p.success_border))
+                    .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::symmetric(14, 12))
                     .show(ui, |ui| {
-                        ui.set_width(width - 28.0);
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let inner_w = width - 30.0;
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
                         ui.horizontal(|ui| {
                             let (chk_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            draw_check_icon(ui.painter(), chk_rect, theme::SUCCESS_DOT);
+                            draw_check_icon(ui.painter(), chk_rect, p.success_dot);
                             ui.label(
-                                RichText::new(format!("Готово за {} мс", stats.elapsed_ms))
+                                RichText::new("Документ готов")
                                     .font(FontId::new(
                                         13.0,
                                         FontFamily::Name(FAMILY_MEDIUM.into()),
                                     ))
-                                    .color(theme::SUCCESS_TEXT),
+                                    .color(p.success_fg),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} мс", stats.elapsed_ms))
+                                        .size(11.0)
+                                        .color(p.success_fg),
+                                );
+                            });
                         });
 
-                        let mut details = format!(
-                            "Абзацев: {}  ·  Рисунков: {}",
-                            stats.paragraphs_formatted, stats.figures_found
-                        );
-                        if stats.captions_normalized > 0 {
-                            details.push_str(&format!("  ·  Подписей: {}", stats.captions_normalized));
+                        let col_w = inner_w / 4.0;
+                        let metrics = [
+                            ("Абзацы", stats.paragraphs_formatted),
+                            ("Рисунки", stats.figures_found),
+                            ("Таблицы", stats.tables_found),
+                            ("Заголовки", stats.headings_formatted),
+                        ];
+                        let (mrow, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 34.0), Sense::hover());
+                        let mp = ui.painter();
+                        for (idx, (label, val)) in metrics.iter().enumerate() {
+                            let cx = mrow.left() + col_w * idx as f32 + col_w * 0.5;
+                            mp.text(
+                                Pos2::new(cx, mrow.top() + 10.0),
+                                Align2::CENTER_CENTER,
+                                val.to_string(),
+                                FontId::new(15.0, FontFamily::Name(FAMILY_BOLD.into())),
+                                p.success_fg,
+                            );
+                            mp.text(
+                                Pos2::new(cx, mrow.top() + 26.0),
+                                Align2::CENTER_CENTER,
+                                *label,
+                                FontId::new(10.5, FontFamily::Proportional),
+                                p.success_fg.gamma_multiply(0.8),
+                            );
                         }
-                        ui.label(RichText::new(details).size(11.6).color(theme::SUCCESS_TEXT));
 
-                        if stats.captions_inserted > 0 {
+                        if stats.captions_inserted > 0 || stats.table_captions_inserted > 0 {
+                            let mut parts = Vec::new();
+                            if stats.captions_inserted > 0 {
+                                parts.push(format!("рис. {}", stats.captions_inserted));
+                            }
+                            if stats.table_captions_inserted > 0 {
+                                parts.push(format!("табл. {}", stats.table_captions_inserted));
+                            }
                             ui.label(
                                 RichText::new(format!(
-                                    "Добавлено подписей-шаблонов: {} — проверьте названия в Word",
-                                    stats.captions_inserted
+                                    "Вставлены шаблоны подписей ({}) — проверьте названия в Word",
+                                    parts.join(", ")
                                 ))
-                                .size(11.2)
-                                .color(Color32::from_rgb(4, 120, 87)),
+                                .size(11.0)
+                                .color(p.warn_fg),
                             );
                         }
                         if let Some(note) = &self.status_note {
                             ui.label(
                                 RichText::new(note)
                                     .font(FontId::new(
-                                        11.3,
+                                        11.2,
                                         FontFamily::Name(FAMILY_MEDIUM.into()),
                                     ))
-                                    .color(theme::SUCCESS_TEXT),
+                                    .color(p.success_fg),
                             );
                         }
                     });
@@ -567,38 +727,41 @@ impl EskdesherApp {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let save_width = (width - 8.0) * 0.65;
-                    let reset_width = width - 8.0 - save_width;
-
-                    let save_label = if already_saved {
-                        "Сохранить копию"
+                    if saved_clone.is_some() {
+                        let w1 = (width - 16.0) * 0.44;
+                        let w2 = (width - 16.0) * 0.34;
+                        let w3 = width - 16.0 - w1 - w2;
+                        if add_primary_button(ui, &p, "Сохранить ещё", Vec2::new(w1, 42.0), true)
+                            .clicked()
+                        {
+                            do_save = true;
+                        }
+                        if add_secondary_button(ui, &p, "Папка", Vec2::new(w2, 42.0)).clicked() {
+                            do_open_folder = true;
+                        }
+                        if add_secondary_button(ui, &p, "Новый", Vec2::new(w3, 42.0)).clicked() {
+                            do_reset = true;
+                        }
                     } else {
-                        "Сохранить файл"
-                    };
-                    if add_primary_button(ui, save_label, Vec2::new(save_width, 42.0), true)
-                        .clicked()
-                    {
-                        do_save = true;
-                    }
-
-                    let reset_btn = ui.add(
-                        egui::Button::new(
-                            RichText::new("Ещё файл")
-                                .font(FontId::new(13.0, FontFamily::Name(FAMILY_MEDIUM.into())))
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .fill(theme::SURFACE)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(CornerRadius::same(12))
-                        .min_size(Vec2::new(reset_width, 42.0)),
-                    );
-                    if reset_btn.clicked() {
-                        do_reset = true;
+                        let w1 = (width - 8.0) * 0.66;
+                        let w2 = width - 8.0 - w1;
+                        if add_primary_button(ui, &p, "Сохранить файл", Vec2::new(w1, 42.0), true)
+                            .clicked()
+                        {
+                            do_save = true;
+                        }
+                        if add_secondary_button(ui, &p, "Ещё файл", Vec2::new(w2, 42.0)).clicked() {
+                            do_reset = true;
+                        }
                     }
                 });
 
                 if do_save {
                     self.save_converted_file();
+                } else if do_open_folder {
+                    if let Some(path) = saved_clone {
+                        reveal_in_explorer(&path);
+                    }
                 } else if do_reset {
                     self.reset();
                 }
@@ -608,22 +771,19 @@ impl EskdesherApp {
                 let mut retry_pick = false;
 
                 Frame::new()
-                    .fill(theme::ERROR_BG)
-                    .stroke(Stroke::new(1.0, theme::ERROR_BORDER))
+                    .fill(p.error_bg)
+                    .stroke(Stroke::new(1.0, p.error_border))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_width(width - 28.0);
-                        ui.label(
-                            RichText::new(msg)
-                                .size(12.0)
-                                .color(theme::ERROR_TEXT),
-                        );
+                        ui.set_width(width - 30.0);
+                        ui.label(RichText::new(msg).size(12.0).color(p.error_fg));
                     });
 
                 ui.add_space(10.0);
                 if add_primary_button(
                     ui,
+                    &p,
                     "Выбрать другой файл",
                     Vec2::new(width, 42.0),
                     true,
@@ -644,12 +804,14 @@ impl eframe::App for EskdesherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_worker();
         let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
         let is_hovering_file = self.handle_dropped_files(&ctx);
+        let p = self.palette;
 
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(theme::BG_CANVAS)
+                    .fill(p.canvas)
                     .inner_margin(Margin::symmetric(22, 20)),
             )
             .show(ui, |ui| {
@@ -659,21 +821,34 @@ impl eframe::App for EskdesherApp {
                 ui.add_space(20.0);
 
                 self.render_drop_zone(ui, is_hovering_file);
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
                 self.render_rules_card(ui);
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
                 self.render_action_area(ui);
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("100% локально · v0.1.0")
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                        RichText::new("100% локально · без интернета")
+                            .size(10.8)
+                            .color(p.text_muted),
                     );
                 });
             });
+    }
+}
+
+fn reveal_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
     }
 }
 
@@ -693,6 +868,136 @@ fn format_file_size(bytes: u64) -> String {
     } else {
         format!("{:.2} МБ", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+fn render_toggle_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    p: &Palette,
+    title: &str,
+    subtitle: &str,
+    value: &mut bool,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *value = !*value;
+    }
+
+    let painter = ui.painter();
+    painter.text(
+        Pos2::new(rect.left(), rect.top() + 8.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(12.2, FontFamily::Name(FAMILY_MEDIUM.into())),
+        p.text_primary,
+    );
+    painter.text(
+        Pos2::new(rect.left(), rect.top() + 23.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::new(10.6, FontFamily::Proportional),
+        p.text_muted,
+    );
+
+    let track_w = 34.0;
+    let track_h = 20.0;
+    let track = Rect::from_min_size(
+        Pos2::new(rect.right() - track_w, rect.center().y - track_h * 0.5),
+        Vec2::new(track_w, track_h),
+    );
+    let track_color = if *value { p.accent } else { p.toggle_off };
+    painter.rect_filled(track, CornerRadius::same(10), track_color);
+    let knob_x = if *value {
+        track.right() - 10.0
+    } else {
+        track.left() + 10.0
+    };
+    painter.circle_filled(Pos2::new(knob_x, track.center().y), 7.2, p.toggle_knob);
+}
+
+fn add_primary_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    size: Vec2,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = if !enabled {
+        p.disabled_bg
+    } else if response.is_pointer_button_down_on() {
+        p.primary_pressed
+    } else if response.hovered() {
+        p.primary_hover
+    } else {
+        p.primary_bg
+    };
+    let fg = if enabled { p.primary_fg } else { p.disabled_fg };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(13.5, FontFamily::Name(FAMILY_MEDIUM.into())),
+        fg,
+    );
+    response
+}
+
+fn add_secondary_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    size: Vec2,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = if response.hovered() {
+        p.secondary_hover
+    } else {
+        p.secondary_bg
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(12.8, FontFamily::Name(FAMILY_MEDIUM.into())),
+        p.text_primary,
+    );
+    response
+}
+
+fn add_icon_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    size: Vec2,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(9), p.surface_alt);
+    }
+    response.on_hover_text(tooltip)
 }
 
 fn draw_dashed_rounded_rect(
@@ -733,194 +1038,180 @@ fn draw_dashed_rounded_rect(
         }
     }
 
-    let dash = 7.0f32;
+    let dash = 6.5f32;
     let gap = 5.0f32;
     let period = dash + gap;
     let mut dist = 0.0f32;
     let mut run: Vec<Pos2> = Vec::new();
 
     for i in 0..dense.len() {
-        let p = dense[i];
+        let pt = dense[i];
         let next = dense[(i + 1) % dense.len()];
-        let in_dash = (dist % period) < dash;
-        if in_dash {
-            run.push(p);
+        if (dist % period) < dash {
+            run.push(pt);
         } else if run.len() >= 2 {
             painter.add(Shape::line(std::mem::take(&mut run), stroke));
         } else {
             run.clear();
         }
-        dist += (next - p).length();
+        dist += (next - pt).length();
     }
     if run.len() >= 2 {
         painter.add(Shape::line(run, stroke));
     }
 }
 
-fn draw_upload_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
-    let badge_rect = Rect::from_center_size(center, Vec2::splat(44.0));
-    painter.rect_filled(badge_rect, CornerRadius::same(12), theme::ACCENT_SOFT);
+fn draw_upload_icon(painter: &egui::Painter, center: Pos2, p: &Palette, active: bool) {
+    let badge = Rect::from_center_size(center, Vec2::splat(46.0));
+    painter.rect_filled(badge, CornerRadius::same(14), if active { p.accent_soft } else { p.surface_alt });
     painter.rect_stroke(
-        badge_rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, theme::ACCENT_BORDER),
+        badge,
+        CornerRadius::same(14),
+        Stroke::new(1.0, if active { p.accent_border } else { p.border }),
         StrokeKind::Inside,
     );
-
-    let stroke = Stroke::new(2.0, color);
+    let color = if active { p.accent } else { p.text_secondary };
+    let stroke = Stroke::new(1.8, color);
     let tray_y = center.y + 8.0;
-    let tray = vec![
-        Pos2::new(center.x - 9.0, tray_y - 3.0),
-        Pos2::new(center.x - 9.0, tray_y + 1.0),
-        Pos2::new(center.x + 9.0, tray_y + 1.0),
-        Pos2::new(center.x + 9.0, tray_y - 3.0),
-    ];
-    painter.add(Shape::line(tray, stroke));
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(center.x - 8.5, tray_y - 3.0),
+            Pos2::new(center.x - 8.5, tray_y + 1.0),
+            Pos2::new(center.x + 8.5, tray_y + 1.0),
+            Pos2::new(center.x + 8.5, tray_y - 3.0),
+        ],
+        stroke,
+    ));
     painter.line_segment(
-        [Pos2::new(center.x, center.y + 4.0), Pos2::new(center.x, center.y - 9.0)],
+        [Pos2::new(center.x, center.y + 4.0), Pos2::new(center.x, center.y - 8.5)],
         stroke,
     );
-    let head = vec![
-        Pos2::new(center.x - 5.0, center.y - 4.0),
-        Pos2::new(center.x, center.y - 9.5),
-        Pos2::new(center.x + 5.0, center.y - 4.0),
-    ];
-    painter.add(Shape::line(head, stroke));
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(center.x - 4.8, center.y - 3.8),
+            Pos2::new(center.x, center.y - 8.8),
+            Pos2::new(center.x + 4.8, center.y - 3.8),
+        ],
+        stroke,
+    ));
 }
 
-fn draw_doc_badge(painter: &egui::Painter, rect: Rect, label: &str) {
-    painter.rect_filled(rect, CornerRadius::same(8), theme::ACCENT_SOFT);
+fn draw_doc_badge(painter: &egui::Painter, rect: Rect, p: &Palette, label: &str) {
+    painter.rect_filled(rect, CornerRadius::same(9), p.accent_soft);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, theme::ACCENT_BORDER),
+        CornerRadius::same(9),
+        Stroke::new(1.0, p.accent_border),
         StrokeKind::Inside,
     );
-    let bar_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 5.0, rect.center().y + 3.0),
-        Pos2::new(rect.right() - 5.0, rect.bottom() - 7.0),
+    let bar = Rect::from_min_max(
+        Pos2::new(rect.left() + 4.5, rect.center().y + 3.0),
+        Pos2::new(rect.right() - 4.5, rect.bottom() - 6.0),
     );
-    painter.rect_filled(bar_rect, CornerRadius::same(4), theme::ACCENT);
+    painter.rect_filled(bar, CornerRadius::same(4), p.accent);
     painter.text(
-        bar_rect.center(),
+        bar.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::new(8.5, FontFamily::Name(FAMILY_BOLD.into())),
+        FontId::new(8.2, FontFamily::Name(FAMILY_BOLD.into())),
         Color32::WHITE,
     );
-    let line_stroke = Stroke::new(1.6, Color32::from_rgb(147, 197, 253));
+    let line_stroke = Stroke::new(1.5, p.accent.gamma_multiply(0.45));
     for i in 0..3 {
-        let y = rect.top() + 9.0 + i as f32 * 5.0;
-        let right = if i == 2 { rect.right() - 13.0 } else { rect.right() - 8.0 };
-        painter.line_segment([Pos2::new(rect.left() + 8.0, y), Pos2::new(right, y)], line_stroke);
-    }
-}
-
-fn add_primary_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    size: Vec2,
-    enabled: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        size,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if enabled && response.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let fill = if !enabled {
-        theme::DISABLED_BG
-    } else if response.is_pointer_button_down_on() {
-        theme::ACCENT_PRESSED
-    } else if response.hovered() {
-        theme::ACCENT_HOVER
-    } else {
-        theme::ACCENT
-    };
-    let text_color = if enabled {
-        Color32::WHITE
-    } else {
-        theme::DISABLED_TEXT
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(12), fill);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::new(13.8, FontFamily::Name(FAMILY_MEDIUM.into())),
-        text_color,
-    );
-    response
-}
-
-fn draw_wrapped_chips(ui: &mut egui::Ui, chips: &[String], max_width: f32) {
-    let font_id = FontId::new(11.4, FontFamily::Proportional);
-    let pad_x = 10.0;
-    let chip_h = 26.0;
-    let gap_x = 6.0;
-    let gap_y = 6.0;
-
-    let mut rows: Vec<Vec<(std::sync::Arc<egui::Galley>, f32)>> = Vec::new();
-    let mut current_row: Vec<(std::sync::Arc<egui::Galley>, f32)> = Vec::new();
-    let mut current_x = 0.0f32;
-
-    for text in chips {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text.clone(), font_id.clone(), theme::CHIP_TEXT);
-        let chip_w = galley.size().x + pad_x * 2.0;
-        let needed = if current_row.is_empty() {
-            chip_w
-        } else {
-            current_x + gap_x + chip_w
-        };
-        if !current_row.is_empty() && needed > max_width {
-            rows.push(std::mem::take(&mut current_row));
-            current_x = 0.0;
-        }
-        if !current_row.is_empty() {
-            current_x += gap_x;
-        }
-        current_x += chip_w;
-        current_row.push((galley, chip_w));
-    }
-    if !current_row.is_empty() {
-        rows.push(current_row);
-    }
-
-    let total_h = rows.len() as f32 * chip_h + (rows.len().saturating_sub(1)) as f32 * gap_y;
-    let (area_rect, _) = ui.allocate_exact_size(Vec2::new(max_width, total_h), Sense::hover());
-    let painter = ui.painter();
-
-    let mut y = area_rect.top();
-    for row in rows {
-        let mut x = area_rect.left();
-        for (galley, chip_w) in row {
-            let chip_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(chip_w, chip_h));
-            painter.rect_filled(chip_rect, CornerRadius::same(8), theme::CHIP_BG);
-            let text_pos = Pos2::new(
-                chip_rect.left() + pad_x,
-                chip_rect.center().y - galley.size().y * 0.5,
-            );
-            painter.galley(text_pos, galley, theme::CHIP_TEXT);
-            x += chip_w + gap_x;
-        }
-        y += chip_h + gap_y;
+        let y = rect.top() + 9.0 + i as f32 * 4.8;
+        let right = if i == 2 { rect.right() - 12.0 } else { rect.right() - 7.5 };
+        painter.line_segment([Pos2::new(rect.left() + 7.5, y), Pos2::new(right, y)], line_stroke);
     }
 }
 
 fn draw_check_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.circle_filled(rect.center(), 7.5, color);
-    let pts = vec![
-        Pos2::new(rect.center().x - 3.3, rect.center().y + 0.2),
-        Pos2::new(rect.center().x - 0.8, rect.center().y + 2.8),
-        Pos2::new(rect.center().x + 3.6, rect.center().y - 2.3),
-    ];
-    painter.add(Shape::line(pts, Stroke::new(1.9, Color32::WHITE)));
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(rect.center().x - 3.2, rect.center().y + 0.2),
+            Pos2::new(rect.center().x - 0.8, rect.center().y + 2.8),
+            Pos2::new(rect.center().x + 3.6, rect.center().y - 2.3),
+        ],
+        Stroke::new(1.9, Color32::WHITE),
+    ));
+}
+
+fn draw_close_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.6, color);
+    painter.line_segment([center + Vec2::new(-4.5, -4.5), center + Vec2::new(4.5, 4.5)], s);
+    painter.line_segment([center + Vec2::new(-4.5, 4.5), center + Vec2::new(4.5, -4.5)], s);
+}
+
+fn draw_replace_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    painter.line_segment([center + Vec2::new(-5.0, -2.5), center + Vec2::new(5.0, -2.5)], s);
+    painter.add(Shape::line(
+        vec![
+            center + Vec2::new(2.2, -5.0),
+            center + Vec2::new(5.2, -2.5),
+            center + Vec2::new(2.2, 0.0),
+        ],
+        s,
+    ));
+    painter.line_segment([center + Vec2::new(-5.0, 2.5), center + Vec2::new(5.0, 2.5)], s);
+    painter.add(Shape::line(
+        vec![
+            center + Vec2::new(-2.2, 0.0),
+            center + Vec2::new(-5.2, 2.5),
+            center + Vec2::new(-2.2, 5.0),
+        ],
+        s,
+    ));
+}
+
+fn draw_chevron(painter: &egui::Painter, center: Pos2, color: Color32, up: bool) {
+    let s = Stroke::new(1.5, color);
+    let dy = if up { 2.0 } else { -2.0 };
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(center.x - 4.0, center.y + dy),
+            Pos2::new(center.x, center.y - dy),
+            Pos2::new(center.x + 4.0, center.y + dy),
+        ],
+        s,
+    ));
+}
+
+fn draw_sun_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    painter.circle_stroke(center, 3.8, Stroke::new(1.5, color));
+    let s = Stroke::new(1.4, color);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(a.cos(), a.sin());
+        painter.line_segment([center + dir * 6.0, center + dir * 7.8], s);
+    }
+}
+
+fn draw_moon_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let mut pts = Vec::with_capacity(28);
+    let r = 6.2f32;
+    let start_outer = 0.25f32;
+    let end_outer = std::f32::consts::TAU - 1.55;
+    for i in 0..=16 {
+        let a = start_outer + (end_outer - start_outer) * (i as f32 / 16.0);
+        pts.push(center + Vec2::new(a.cos() * r, a.sin() * r));
+    }
+    let p_start = pts[0];
+    let p_end = *pts.last().unwrap();
+    let ic = center + Vec2::new(3.0, -2.5);
+    let ir = 5.0f32;
+    let a1 = (p_end.y - ic.y).atan2(p_end.x - ic.x);
+    let a2 = (p_start.y - ic.y).atan2(p_start.x - ic.x);
+    let mut diff = a2 - a1;
+    while diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    while diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    for i in 1..12 {
+        let a = a1 + diff * (i as f32 / 12.0);
+        pts.push(ic + Vec2::new(a.cos() * ir, a.sin() * ir));
+    }
+    painter.add(Shape::closed_line(pts, Stroke::new(1.5, color)));
 }

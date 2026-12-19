@@ -1,6 +1,6 @@
 [package]
 name = "eskdesher"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Офлайн-утилита для форматирования документов .docx по правилам ЕСКД"
 license = "MIT"

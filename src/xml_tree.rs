@@ -274,13 +274,17 @@ fn push_node(stack: &mut [XmlElement], roots: &mut Vec<XmlNode>, node: XmlNode) 
 pub fn serialize_xml(nodes: &[XmlNode]) -> Result<String, String> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     for node in nodes {
-        write_node(&mut writer, node)?;
+        write_node(&mut writer, node, 0)?;
     }
     let bytes = writer.into_inner().into_inner();
     String::from_utf8(bytes).map_err(|err| format!("Ошибка сериализации UTF-8 XML: {err}"))
 }
 
-fn write_node(writer: &mut Writer<Cursor<Vec<u8>>>, node: &XmlNode) -> Result<(), String> {
+fn write_node(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    node: &XmlNode,
+    depth: usize,
+) -> Result<(), String> {
     match node {
         XmlNode::Element(el) => {
             let mut start = BytesStart::new(el.name.as_str());
@@ -296,7 +300,7 @@ fn write_node(writer: &mut Writer<Cursor<Vec<u8>>>, node: &XmlNode) -> Result<()
                     .write_event(Event::Start(start))
                     .map_err(|err| format!("Ошибка записи XML-тега: {err}"))?;
                 for child in &el.children {
-                    write_node(writer, child)?;
+                    write_node(writer, child, depth + 1)?;
                 }
                 writer
                     .write_event(Event::End(BytesEnd::new(el.name.as_str())))
@@ -304,9 +308,16 @@ fn write_node(writer: &mut Writer<Cursor<Vec<u8>>>, node: &XmlNode) -> Result<()
             }
         }
         XmlNode::Text(text) => {
-            writer
-                .write_event(Event::Text(BytesText::new(text)))
-                .map_err(|err| format!("Ошибка записи текста XML: {err}"))?;
+            if depth == 0 && text.trim().is_empty() {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                writer
+                    .write_event(Event::Text(BytesText::from_escaped(normalized)))
+                    .map_err(|err| format!("Ошибка записи текста XML: {err}"))?;
+            } else {
+                writer
+                    .write_event(Event::Text(BytesText::new(text)))
+                    .map_err(|err| format!("Ошибка записи текста XML: {err}"))?;
+            }
         }
         XmlNode::CData(text) => {
             writer
